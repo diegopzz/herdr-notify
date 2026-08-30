@@ -12,6 +12,7 @@ jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -20,7 +21,12 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-13
+          # Cross-compiled from the arm64 runner rather than built on macos-13.
+          # MEASURED on the v0.1.0 tag: both other targets finished while this
+          # job sat `queued` for over 10 minutes and never picked up a runner,
+          # which blocks the whole release job behind it. Nothing here links
+          # against C, so the arm64 host builds the x86_64 artifact fine.
+          - os: macos-latest
             target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
