@@ -4,6 +4,7 @@
 mod api;
 mod exec;
 mod notify;
+mod state;
 mod watch;
 
 const USAGE: &str = "\
@@ -13,7 +14,11 @@ USAGE
     herdr-notify <COMMAND> [OPTIONS]
 
 COMMANDS
-    watch          follow agent state and notify on blocked / finished
+    watch          follow agent state and notify (runs in the foreground)
+    start          start the watcher in the background
+    stop           stop a background watcher
+    status         is a watcher running, and what did it last report
+    focus          jump to the pane the last notification was about
     doctor         report what this host can actually deliver, and why
     test           send one notification through the detected backend
     version        print the version
@@ -68,6 +73,10 @@ fn main() {
                 1
             }
         },
+        "focus" => cmd_focus(&client),
+        "status" => cmd_status(),
+        "stop" => cmd_stop(),
+        "start" => cmd_start(remote_only, verbose),
         "watch" => {
             if backend == notify::Backend::None {
                 eprintln!("herdr-notify: nothing on this host can show a notification.");
@@ -147,5 +156,117 @@ fn yes_no(b: bool) -> &'static str {
         "yes"
     } else {
         "no"
+    }
+}
+
+/// Jump to the pane the last notification was about.
+///
+/// This is the answer to "can I click the notification?" — on WSL you cannot:
+/// a Windows toast can only call back into a process with a registered
+/// AppUserModelID and a COM activator, which a Linux binary has no way to be.
+/// So the jump is a keypress instead. Bind it once and the toast becomes
+/// actionable without ever touching the mouse.
+fn cmd_focus(client: &api::Client) -> i32 {
+    let Some(last) = state::load_last() else {
+        eprintln!("herdr-notify: nothing has been notified yet");
+        return 1;
+    };
+    // Focus the workspace first: focusing a pane in a workspace you are not in
+    // leaves you looking at the wrong screen on some layouts.
+    if let Some(ws) = &last.workspace_id {
+        if let Err(e) = client.request("workspace.focus", serde_json::json!({ "workspace_id": ws })) {
+            eprintln!("herdr-notify: workspace.focus: {e}");
+        }
+    }
+    match client.request("pane.focus", serde_json::json!({ "pane_id": last.pane_id })) {
+        Ok(_) => {
+            println!("{} → {}", last.pane_id, last.title);
+            0
+        }
+        Err(e) => {
+            // The usual cause is a pane that has since closed, which is worth
+            // saying plainly rather than as a raw socket error.
+            eprintln!("herdr-notify: cannot focus {} ({e})", last.pane_id);
+            1
+        }
+    }
+}
+
+fn cmd_status() -> i32 {
+    match state::running_pid() {
+        Some(pid) => println!("watcher running (pid {pid})"),
+        None => println!("watcher not running"),
+    }
+    match state::load_last() {
+        Some(l) => println!("last notified: {} — {}", l.pane_id, l.title),
+        None => println!("last notified: (nothing yet)"),
+    }
+    0
+}
+
+fn cmd_stop() -> i32 {
+    let Some(pid) = state::running_pid() else {
+        println!("no watcher running");
+        return 0;
+    };
+    // SIGTERM by pid, never `pkill -f herdr-notify` — that pattern matches the
+    // shell running it and kills its own caller.
+    let ok = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        state::clear_pid();
+        println!("stopped watcher (pid {pid})");
+        0
+    } else {
+        eprintln!("herdr-notify: could not stop pid {pid}");
+        1
+    }
+}
+
+/// Spawn a detached watcher. Used by the plugin's startup hook, which herdr
+/// documents as one-shot: the hook spawns this and exits, rather than being
+/// held open as a supervised daemon.
+fn cmd_start(remote_only: bool, verbose: bool) -> i32 {
+    if let Some(pid) = state::running_pid() {
+        println!("watcher already running (pid {pid})");
+        return 0;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("herdr-notify: cannot find own path: {e}");
+            return 1;
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("watch");
+    if remote_only {
+        cmd.arg("--remote-only");
+    }
+    if verbose {
+        cmd.arg("--verbose");
+    }
+    let log = state::state_dir().join("watch.log");
+    let _ = std::fs::create_dir_all(state::state_dir());
+    if let Ok(f) = std::fs::File::create(&log) {
+        let err = match f.try_clone() {
+            Ok(c) => c,
+            Err(_) => return 1,
+        };
+        cmd.stdout(f).stderr(err);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(child) => {
+            println!("watcher started (pid {}), logging to {}", child.id(), log.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("herdr-notify: spawn failed: {e}");
+            1
+        }
     }
 }

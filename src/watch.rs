@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::api::{self, Client, Snapshot};
 use crate::notify::{self, Backend};
+use crate::state;
 
 /// Which transitions are worth interrupting a human for.
 ///
@@ -172,6 +173,16 @@ impl Watcher {
             .unwrap_or(name);
         let body = if what.is_empty() { pane.to_string() } else { format!("{what}  ({pane})") };
 
+        // Record it before delivering: `focus` must work even if the toast
+        // itself fails, and a failed toast is exactly when you most want to
+        // find the pane it was about.
+        state::save_last(&state::LastNotified {
+            pane_id: pane.to_string(),
+            workspace_id: ws.cloned(),
+            title: title.clone(),
+            unix_ms: state::now_ms(),
+        });
+
         match notify::show(self.backend, &title, &body) {
             Ok(true) => self.delivered += 1,
             Ok(false) => eprintln!("herdr-notify: no delivery backend available; dropped: {title}"),
@@ -185,6 +196,7 @@ impl Watcher {
 /// restarts, live handoffs), so reconnect rather than exit — a watcher that
 /// dies on the first blip is one you stop trusting.
 pub fn run(client: Client, backend: Backend, remote_only: bool, verbose: bool) -> i32 {
+    state::write_pid();
     let mut watcher = Watcher::new(backend, load_mirror_hosts(), remote_only);
     let mut primed = false;
     let mut backoff = 1u64;

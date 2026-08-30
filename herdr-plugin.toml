@@ -1,0 +1,56 @@
+id = "herdr-notify"
+name = "Herdr Notify"
+version = "0.1.0"
+min_herdr_version = "0.7.2"
+description = "Desktop notifications for herdr agents, including the ones running on other machines"
+platforms = ["macos", "linux"]
+
+# Fetch the prebuilt binary for this platform into ./bin/herdr-notify.
+# A source build is the fallback, not the default: one machine in the fleet
+# this was written for has no cargo at all, so requiring a toolchain would
+# make the plugin uninstallable exactly where it is most useful.
+# (`herdr plugin link` skips build commands; dev checkouts build themselves.)
+[[build]]
+command = ["bash", "scripts/install.sh"]
+
+# Start the watcher when herdr starts, and again after a live handoff.
+# Startup hooks are documented as one-shot rather than supervised daemons, so
+# `start` spawns a detached watcher and exits rather than being held open.
+[[startup]]
+command = ["./bin/herdr-notify", "start"]
+
+[[actions]]
+id = "start"
+title = "Notify: start"
+description = "Start the background watcher (idempotent)"
+command = ["./bin/herdr-notify", "start"]
+
+[[actions]]
+id = "stop"
+title = "Notify: stop"
+description = "Stop the background watcher"
+command = ["./bin/herdr-notify", "stop"]
+
+[[actions]]
+id = "status"
+title = "Notify: status"
+description = "Is the watcher running, and what did it last report"
+command = ["./bin/herdr-notify", "status"]
+
+[[actions]]
+id = "focus"
+title = "Notify: go to the last notified pane"
+description = "Jump to the pane the most recent notification was about"
+command = ["./bin/herdr-notify", "focus"]
+
+[[actions]]
+id = "test"
+title = "Notify: send a test notification"
+description = "Send one notification through the detected delivery backend"
+command = ["./bin/herdr-notify", "test"]
+
+[[actions]]
+id = "doctor"
+title = "Notify: doctor"
+description = "Report what this host can deliver, and name what is missing when it cannot"
+command = ["./bin/herdr-notify", "doctor"]

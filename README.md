@@ -50,6 +50,40 @@ false pairs on every redraw).
 
 ## Install
 
+As a herdr plugin:
+
+```bash
+herdr plugin install diegopzz/herdr-notify
+```
+
+No Rust toolchain needed — the build step downloads the prebuilt binary for
+your platform and verifies its SHA256 before running it. A source build is the
+fallback when there is no prebuilt for your target. (One machine in the fleet
+this was written for has no cargo at all, so requiring a toolchain would make
+it uninstallable exactly where it is most useful.)
+
+The plugin starts the watcher on herdr startup and again after a live handoff,
+and gives you these actions:
+
+| Action | |
+|---|---|
+| `Notify: start` / `stop` / `status` | control the background watcher |
+| `Notify: go to the last notified pane` | jump to whatever the toast was about |
+| `Notify: send a test notification` | prove delivery works |
+| `Notify: doctor` | what this host can deliver, and why not |
+
+Bind the jump to a key in `~/.config/herdr/config.toml`:
+
+```toml
+[[keys.command]]
+key = "prefix+n"
+type = "plugin_action"
+command = "herdr-notify.focus"
+description = "go to the last notified pane"
+```
+
+### Standalone
+
 ```bash
 git clone https://github.com/diegopzz/herdr-notify
 cd herdr-notify
@@ -58,7 +92,7 @@ install -m 0755 target/release/herdr-notify ~/.local/bin/
 
 herdr-notify doctor     # what can this host deliver, and why not
 herdr-notify test       # send one, right now
-herdr-notify watch      # follow agent state and notify
+herdr-notify start      # background watcher
 ```
 
 ### Run it always (systemd user service)
@@ -89,7 +123,9 @@ systemctl --user daemon-reload && systemctl --user enable --now herdr-notify
 
 | | |
 |---|---|
-| `watch` | follow agent state and notify. `--remote-only` for other machines only, `--verbose` to log every decision |
+| `watch` | follow agent state and notify, in the foreground. `--remote-only` for other machines only, `--verbose` to log every decision |
+| `start` / `stop` / `status` | run the watcher in the background |
+| `focus` | jump to the pane the last notification was about |
 | `doctor` | report what this host can deliver, and name what is missing when it cannot |
 | `test` | send one notification through the detected backend |
 
@@ -127,6 +163,18 @@ The host name comes from the mirror's workspace label prefix
 It is matched against known hosts rather than by shape on purpose: an ordinary
 local workspace named `fix: the thing` would otherwise be reported as living
 on a machine called `fix`.
+
+## Clicking the notification
+
+You cannot — not on WSL. A Windows toast can only call back into a process
+that registered an AppUserModelID and a COM activator, and a Linux binary has
+no way to be one.
+
+So the jump is a keypress instead: `herdr-notify focus` sends you to the pane
+the last notification was about, focusing its workspace first. Bind it once
+(see above) and the toast becomes actionable without touching the mouse. The
+target is recorded *before* delivery is attempted, so it works even when the
+toast itself fails — which is exactly when you most want to find the pane.
 
 ## Known limitation
 
