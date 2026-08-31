@@ -21,11 +21,16 @@ pub fn state_dir() -> PathBuf {
 
 /// The pane a notification last pointed at.
 ///
-/// A Windows toast cannot carry a click action back into WSL — that needs a
-/// registered AppUserModelID and a COM activator on the Windows side, which a
-/// Linux binary cannot provide. So the toast stays informational and the jump
-/// is a keypress: `herdr-notify focus` sends you to whatever the last one was
-/// about. One key, no aim required.
+/// A toast now carries its own target (see `protocol.rs`), so a click goes
+/// straight to the pane it was about. This is still kept for two cases the URI
+/// cannot cover: a bare `herdr-notify focus` with no argument, and a click that
+/// arrives with an unparseable URI, where landing on the last notification beats
+/// an error the user will never see.
+///
+/// The earlier note here said a Windows toast could not carry a click back into
+/// WSL without a registered AppUserModelID and a COM activator. That is true of
+/// `activationType="foreground"` only; `protocol` activation goes through
+/// ShellExecute and needs nothing but a URI scheme in HKCU.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LastNotified {
     pub pane_id: String,

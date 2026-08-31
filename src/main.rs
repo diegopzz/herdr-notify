@@ -4,6 +4,7 @@
 mod api;
 mod exec;
 mod notify;
+mod protocol;
 mod state;
 mod watch;
 
@@ -18,13 +19,19 @@ COMMANDS
     start          start the watcher in the background
     stop           stop a background watcher
     status         is a watcher running, and what did it last report
-    focus          jump to the pane the last notification was about
+    focus          jump to the pane a notification was about
+    handle-uri     handle a clicked notification (herdr-notify: URI)
+    register-protocol
+                   register the URI scheme so a Windows toast click works
     doctor         report what this host can actually deliver, and why
     test           send one notification through the detected backend
     version        print the version
 
 OPTIONS
     --remote-only  notify only for panes on other machines (via herdr-mirror)
+    --pane <id>    focus: which pane (default: the last notified)
+    --workspace <id>
+                   focus: which workspace to switch to first
     --verbose      log every decision to stderr
     -h, --help     this text
 
@@ -39,15 +46,33 @@ fn main() {
         std::process::exit(3);
     }
     let cmd = args[0].clone();
-    let remote_only = args.iter().any(|a| a == "--remote-only");
-    let verbose = args.iter().any(|a| a == "--verbose");
-    for a in args.iter().skip(1) {
-        if !matches!(a.as_str(), "--remote-only" | "--verbose") {
-            eprintln!("herdr-notify: unknown option: {a}\n");
-            eprint!("{USAGE}");
-            std::process::exit(3);
+    let mut remote_only = false;
+    let mut verbose = false;
+    let mut pane: Option<String> = None;
+    let mut workspace: Option<String> = None;
+    let mut positional: Option<String> = None;
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--remote-only" => remote_only = true,
+            "--verbose" => verbose = true,
+            "--pane" => pane = it.next().cloned(),
+            "--workspace" => workspace = it.next().cloned(),
+            // handle-uri is invoked by the shell, which hands us the URI as a
+            // bare argument; no other command takes a positional.
+            other if !other.starts_with('-') && positional.is_none() => {
+                positional = Some(other.to_string())
+            }
+            other => {
+                eprintln!("herdr-notify: unknown option: {other}");
+                eprintln!();
+                eprint!("{USAGE}");
+                std::process::exit(3);
+            }
         }
     }
+    let focus_target =
+        pane.map(|pane_id| protocol::FocusTarget { pane_id, workspace_id: workspace });
 
     let backend = notify::detect();
     let socket = api::socket_path();
@@ -59,7 +84,7 @@ fn main() {
             0
         }
         "doctor" => doctor(&client, &socket, backend),
-        "test" => match notify::show(backend, "herdr-notify", "delivery works") {
+        "test" => match notify::show(backend, "herdr-notify", "delivery works", None) {
             Ok(true) => {
                 println!("sent one notification via {backend}");
                 0
@@ -73,7 +98,9 @@ fn main() {
                 1
             }
         },
-        "focus" => cmd_focus(&client),
+        "focus" => cmd_focus(&client, focus_target),
+        "handle-uri" => cmd_handle_uri(&client, positional.as_deref()),
+        "register-protocol" => cmd_register_protocol(),
         "status" => cmd_status(),
         "stop" => cmd_stop(),
         "start" => cmd_start(remote_only, verbose),
@@ -166,27 +193,106 @@ fn yes_no(b: bool) -> &'static str {
 /// AppUserModelID and a COM activator, which a Linux binary has no way to be.
 /// So the jump is a keypress instead. Bind it once and the toast becomes
 /// actionable without ever touching the mouse.
-fn cmd_focus(client: &api::Client) -> i32 {
-    let Some(last) = state::load_last() else {
-        eprintln!("herdr-notify: nothing has been notified yet");
-        return 1;
+/// Focus a pane by id, or whatever the last notification was about.
+fn cmd_focus(client: &api::Client, target: Option<protocol::FocusTarget>) -> i32 {
+    let (pane_id, workspace_id, label) = match target {
+        Some(t) => (t.pane_id.clone(), t.workspace_id.clone(), t.pane_id),
+        None => match state::load_last() {
+            Some(last) => (last.pane_id, last.workspace_id, last.title),
+            None => {
+                eprintln!("herdr-notify: nothing has been notified yet");
+                return 1;
+            }
+        },
     };
     // Focus the workspace first: focusing a pane in a workspace you are not in
     // leaves you looking at the wrong screen on some layouts.
-    if let Some(ws) = &last.workspace_id {
+    if let Some(ws) = &workspace_id {
         if let Err(e) = client.request("workspace.focus", serde_json::json!({ "workspace_id": ws })) {
             eprintln!("herdr-notify: workspace.focus: {e}");
         }
     }
-    match client.request("pane.focus", serde_json::json!({ "pane_id": last.pane_id })) {
+    match client.request("pane.focus", serde_json::json!({ "pane_id": pane_id })) {
         Ok(_) => {
-            println!("{} → {}", last.pane_id, last.title);
+            println!("{pane_id} → {label}");
             0
         }
         Err(e) => {
             // The usual cause is a pane that has since closed, which is worth
             // saying plainly rather than as a raw socket error.
-            eprintln!("herdr-notify: cannot focus {} ({e})", last.pane_id);
+            eprintln!("herdr-notify: cannot focus {pane_id} ({e})");
+            1
+        }
+    }
+}
+
+/// Handle a click. The shell hands us the whole URI as one argument.
+fn cmd_handle_uri(client: &api::Client, uri: Option<&str>) -> i32 {
+    let Some(uri) = uri else {
+        eprintln!("herdr-notify: handle-uri needs a {} URI", protocol::SCHEME);
+        return 3;
+    };
+    match protocol::parse_focus_uri(uri) {
+        // An unparseable URI falls back to the last notification rather than
+        // failing: the user clicked a toast, and going somewhere sensible
+        // beats an error they will never see.
+        None => {
+            eprintln!("herdr-notify: not a focus URI, using the last notification: {uri}");
+            cmd_focus(client, None)
+        }
+        Some(t) => cmd_focus(client, Some(t)),
+    }
+}
+
+/// Register the URI scheme so a Windows toast click reaches back into WSL.
+///
+/// Two HKCU keys, no admin rights and no packaged identity — see the module
+/// note in `protocol.rs` for why this works where a COM activator would be
+/// needed for `activationType="foreground"`.
+fn cmd_register_protocol() -> i32 {
+    let Some(ps) = notify::powershell_bin() else {
+        eprintln!("herdr-notify: register-protocol is for WSL; powershell.exe not found");
+        return 1;
+    };
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => {
+            eprintln!("herdr-notify: cannot find my own path: {e}");
+            return 1;
+        }
+    };
+    // -d only when we know the distro. Without it wsl.exe uses the default,
+    // which is right far more often than a guessed name would be.
+    let distro = std::env::var("WSL_DISTRO_NAME").ok().filter(|s| !s.is_empty());
+    let d = match &distro {
+        Some(n) => format!(" -d {n}"),
+        None => String::new(),
+    };
+    let command = format!("wsl.exe{d} -e {exe} handle-uri \"%1\"");
+    let key = format!("HKCU:\\Software\\Classes\\{}", protocol::SCHEME);
+    let script = format!(
+        "New-Item -Path '{key}' -Force | Out-Null; \
+         Set-ItemProperty -Path '{key}' -Name '(Default)' -Value 'URL:{scheme}'; \
+         Set-ItemProperty -Path '{key}' -Name 'URL Protocol' -Value ''; \
+         New-Item -Path '{key}\\shell\\open\\command' -Force | Out-Null; \
+         Set-ItemProperty -Path '{key}\\shell\\open\\command' -Name '(Default)' -Value '{cmd}'; \
+         Write-Output 'registered'",
+        key = key,
+        scheme = protocol::SCHEME,
+        cmd = command.replace('\'', "''")
+    );
+    match exec::run(&ps, &["-NoProfile", "-Command", &script], std::time::Duration::from_secs(30)) {
+        Ok(out) if out.ok() => {
+            println!("registered {}: → {command}", protocol::SCHEME);
+            println!("click a notification to jump to the pane it is about");
+            0
+        }
+        Ok(out) => {
+            eprintln!("herdr-notify: registration failed: {}", out.trimmed());
+            1
+        }
+        Err(e) => {
+            eprintln!("herdr-notify: {ps}: {e}");
             1
         }
     }
