@@ -92,9 +92,26 @@ fn applescript_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// XML-escape. The toast payload is now real XML we build ourselves (a
+/// `ToastGeneric` binding, because only that form carries a `launch`), where
+/// the old `ToastText02` template let WinRT create the text nodes for us and
+/// did the escaping on our behalf.
+fn xml_escape(s: &str) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control()).take(180).collect();
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 /// Show one notification. Returns Ok(false) when this host has no way to show
 /// one — the caller reports that once, loudly, instead of pretending it worked.
-pub fn show(backend: Backend, title: &str, body: &str) -> Result<bool, String> {
+///
+/// `launch` is a URI to open when the toast is clicked (see [`crate::protocol`]).
+/// Where a backend cannot carry one the notification is still shown, just
+/// informational — a missing click is worth far less than a missing toast.
+pub fn show(backend: Backend, title: &str, body: &str, launch: Option<&str>) -> Result<bool, String> {
     let timeout = Duration::from_secs(20);
     match backend {
         Backend::None => Ok(false),
@@ -102,15 +119,29 @@ pub fn show(backend: Backend, title: &str, body: &str) -> Result<bool, String> {
             // WinRT toast. The AppUserModelID is PowerShell's own, which is
             // registered on every Windows install — using an unregistered id
             // makes Show() succeed and display nothing.
+            //
+            // `activationType="protocol"` is what makes the toast clickable
+            // from here: it hands `launch` to ShellExecute rather than trying
+            // to activate this process, so no COM activator and no packaged
+            // app identity are needed. The scheme is registered by
+            // `herdr-notify register-protocol`.
+            let launch_attr = match launch {
+                Some(u) => format!(" launch=\"{}\" activationType=\"protocol\"", xml_escape(u)),
+                None => String::new(),
+            };
+            let xml = format!(
+                "<toast{}><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+                launch_attr,
+                xml_escape(title),
+                xml_escape(body)
+            );
             let script = format!(
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null; \
-                 $t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-                 $n=$t.GetElementsByTagName('text'); \
-                 $n.Item(0).AppendChild($t.CreateTextNode('{}')) | Out-Null; \
-                 $n.Item(1).AppendChild($t.CreateTextNode('{}')) | Out-Null; \
-                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($t))",
-                ps_escape(title),
-                ps_escape(body)
+                 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType=WindowsRuntime] | Out-Null; \
+                 $x=New-Object Windows.Data.Xml.Dom.XmlDocument; \
+                 $x.LoadXml('{}'); \
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($x))",
+                ps_escape(&xml)
             );
             let bin = powershell_bin().ok_or("powershell.exe not found")?;
             let out = exec::run(&bin, &["-NoProfile", "-Command", &script], timeout)
@@ -118,6 +149,22 @@ pub fn show(backend: Backend, title: &str, body: &str) -> Result<bool, String> {
             Ok(out.ok())
         }
         Backend::MacOsScript => {
+            // `display notification` has no click action at all, so when a
+            // launch is wanted and terminal-notifier is installed we use that
+            // instead — its -execute runs a command on click. osascript stays
+            // the fallback, because a notification with no click still beats
+            // no notification.
+            if let (Some(uri), true) = (launch, exec::have("terminal-notifier")) {
+                let out = exec::run(
+                    "terminal-notifier",
+                    &["-title", title, "-message", body, "-execute", &open_cmd(uri)],
+                    timeout,
+                )
+                .map_err(|e| format!("terminal-notifier: {e}"))?;
+                if out.ok() {
+                    return Ok(true);
+                }
+            }
             let script = format!(
                 "display notification \"{}\" with title \"{}\"",
                 applescript_escape(body),
@@ -128,11 +175,49 @@ pub fn show(backend: Backend, title: &str, body: &str) -> Result<bool, String> {
             Ok(out.ok())
         }
         Backend::NotifySend => {
+            // notify-send can carry an action, but only by blocking on
+            // --wait until the user clicks or the toast expires. The watcher
+            // must not block, so the click is handled by a detached child.
+            if let Some(uri) = launch {
+                if exec::spawn_detached(
+                    "sh",
+                    &[
+                        "-c",
+                        &format!(
+                            "a=$(notify-send --wait --action=default=Focus -- {} {} 2>/dev/null); \
+                             [ \"$a\" = default ] && exec {}",
+                            sh_quote(title),
+                            sh_quote(body),
+                            open_cmd(uri)
+                        ),
+                    ],
+                )
+                .is_ok()
+                {
+                    return Ok(true);
+                }
+            }
             let out = exec::run("notify-send", &["--", title, body], timeout)
                 .map_err(|e| format!("notify-send: {e}"))?;
             Ok(out.ok())
         }
     }
+}
+
+/// The command a click should run: this binary, told exactly where to go.
+///
+/// `current_exe` rather than a name on PATH — the plugin root is a managed
+/// checkout that herdr replaces on update, and the installed binary is not
+/// necessarily the one a PATH lookup would find.
+fn open_cmd(uri: &str) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "herdr-notify".into());
+    format!("{} handle-uri {}", sh_quote(&exe), sh_quote(uri))
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 impl std::fmt::Display for Backend {
@@ -172,6 +257,6 @@ mod tests {
 
     #[test]
     fn no_backend_reports_false_rather_than_claiming_success() {
-        assert_eq!(show(Backend::None, "t", "b").unwrap(), false);
+        assert_eq!(show(Backend::None, "t", "b", None).unwrap(), false);
     }
 }

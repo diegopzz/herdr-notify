@@ -183,7 +183,8 @@ impl Watcher {
             unix_ms: state::now_ms(),
         });
 
-        match notify::show(self.backend, &title, &body) {
+        let uri = crate::protocol::focus_uri(pane, ws.map(String::as_str));
+        match notify::show(self.backend, &title, &body, Some(&uri)) {
             Ok(true) => self.delivered += 1,
             Ok(false) => eprintln!("herdr-notify: no delivery backend available; dropped: {title}"),
             Err(e) => eprintln!("herdr-notify: delivery failed: {e}"),

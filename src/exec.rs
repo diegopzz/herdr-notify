@@ -151,3 +151,25 @@ mod tests {
         assert!(matches!(e, ExecError::Spawn(_)));
     }
 }
+
+/// Start a process we are not going to wait for.
+///
+/// Used for the click handlers: `notify-send --wait` blocks until the toast is
+/// clicked or expires, and the watcher must keep reading events meanwhile. The
+/// child is reaped on a thread rather than left to `drop`, because a watcher
+/// runs for days and an unreaped child per notification is a zombie per
+/// notification.
+pub fn spawn_detached(program: &str, args: &[&str]) -> Result<(), ExecError> {
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| ExecError::Spawn(e.to_string()))?;
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    Ok(())
+}
